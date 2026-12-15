@@ -3,7 +3,7 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 use rprox::cli::Cli;
-use rprox::config::Config;
+use rprox::config::{Config, format_human_duration};
 use rprox::server::Server;
 use rprox::tls::{init_crypto_provider, is_fips_enabled};
 
@@ -69,7 +69,7 @@ fn print_config_summary(config: &Config) {
     }
     println!(
         "  shutdown_timeout: {}",
-        humantime::format_duration(config.shutdown_timeout)
+        format_human_duration(config.shutdown_timeout)
     );
     println!("  routes ({}):", config.routes.len());
     for route in &config.routes {
@@ -83,7 +83,7 @@ fn print_config_summary(config: &Config) {
             if route.strip_prefix { " strip" } else { "" },
             route.upstream_protocol,
             upstreams.join(", "),
-            humantime::format_duration(route.timeouts.connect),
+            format_human_duration(route.timeouts.connect),
             fmt_opt_dur(route.timeouts.response_header),
             fmt_opt_dur(route.timeouts.idle),
             fmt_opt_dur(route.timeouts.request),
@@ -93,7 +93,7 @@ fn print_config_summary(config: &Config) {
 
 fn fmt_opt_dur(dur: Option<std::time::Duration>) -> String {
     match dur {
-        Some(d) => humantime::format_duration(d).to_string(),
+        Some(d) => format_human_duration(d),
         None => "none".to_string(),
     }
 }

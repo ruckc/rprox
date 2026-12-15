@@ -32,7 +32,6 @@ h3-quinn = "0.0.12"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-humantime = "2"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "logging", "tls12", "webpki-roots", "webpki-tokio"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "server", "server-auto", "tokio"] }

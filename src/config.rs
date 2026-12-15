@@ -62,7 +62,7 @@ impl DurationSetting {
             return Ok(Self::Disabled);
         }
 
-        let dur = humantime::parse_duration(trimmed)
+        let dur = parse_human_duration(trimmed)
             .map_err(|e| format!("invalid duration '{trimmed}': {e}"))?;
         if dur.is_zero() {
             Ok(Self::Disabled)
@@ -657,6 +657,120 @@ impl Config {
     }
 }
 
+/// Parses human-readable durations such as `"500ms"`, `"5s"`, `"1m30s"`, `"2h"`, or `"1d"`.
+pub fn parse_human_duration(input: &str) -> Result<Duration, String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err("duration cannot be empty".to_string());
+    }
+
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut total = Duration::ZERO;
+    let mut saw_part = false;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(format!("expected number at '{}'", &s[i..]));
+        }
+        let value: u64 = s[num_start..i]
+            .parse()
+            .map_err(|_| format!("number overflow in '{}'", &s[num_start..i]))?;
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i == unit_start {
+            return Err(format!("missing unit after '{value}'"));
+        }
+        let unit = &s[unit_start..i];
+
+        let part = match unit.to_ascii_lowercase().as_str() {
+            "ns" => Duration::from_nanos(value),
+            "us" | "usec" => Duration::from_micros(value),
+            "ms" | "msec" => Duration::from_millis(value),
+            "s" | "sec" | "secs" => Duration::from_secs(value),
+            "m" | "min" | "mins" => value
+                .checked_mul(60)
+                .map(Duration::from_secs)
+                .ok_or_else(|| "duration overflow".to_string())?,
+            "h" | "hr" | "hrs" => value
+                .checked_mul(3600)
+                .map(Duration::from_secs)
+                .ok_or_else(|| "duration overflow".to_string())?,
+            "d" | "day" | "days" => value
+                .checked_mul(86_400)
+                .map(Duration::from_secs)
+                .ok_or_else(|| "duration overflow".to_string())?,
+            other => return Err(format!("unknown duration unit '{other}'")),
+        };
+
+        total = total
+            .checked_add(part)
+            .ok_or_else(|| "duration overflow".to_string())?;
+        saw_part = true;
+    }
+
+    if !saw_part {
+        return Err("duration cannot be empty".to_string());
+    }
+
+    Ok(total)
+}
+
+/// Formats a `Duration` cleanly (e.g. `"500ms"`, `"10s"`, `"1m30s"`, `"2h"`).
+pub fn format_human_duration(dur: Duration) -> String {
+    if dur.is_zero() {
+        return "0s".to_string();
+    }
+
+    let mut secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let mut out = String::new();
+
+    if secs >= 86_400 {
+        let days = secs / 86_400;
+        secs %= 86_400;
+        out.push_str(&format!("{days}d"));
+    }
+    if secs >= 3600 {
+        let hours = secs / 3600;
+        secs %= 3600;
+        out.push_str(&format!("{hours}h"));
+    }
+    if secs >= 60 {
+        let mins = secs / 60;
+        secs %= 60;
+        out.push_str(&format!("{mins}m"));
+    }
+    if secs > 0 {
+        out.push_str(&format!("{secs}s"));
+    }
+    if millis > 0 {
+        out.push_str(&format!("{millis}ms"));
+    } else if out.is_empty() {
+        out.push_str(&format!("{}ns", dur.subsec_nanos()));
+    }
+
+    out
+}
+
 /// Parses standard `SocketAddr` or Caddy-style `:8080` shorthand (mapped to `0.0.0.0:8080`).
 pub fn parse_listen_addr(raw: &str) -> Result<SocketAddr, ConfigError> {
     let trimmed = raw.trim();
@@ -733,6 +847,31 @@ fn parse_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_and_formats_human_durations() {
+        assert_eq!(parse_human_duration("0s").unwrap(), Duration::ZERO);
+        assert_eq!(
+            parse_human_duration("500ms").unwrap(),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            parse_human_duration("1m30s").unwrap(),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            parse_human_duration("2h 15m").unwrap(),
+            Duration::from_secs(2 * 3600 + 15 * 60)
+        );
+        assert!(parse_human_duration("10").is_err());
+        assert!(parse_human_duration("10x").is_err());
+        assert!(parse_human_duration("").is_err());
+
+        assert_eq!(format_human_duration(Duration::ZERO), "0s");
+        assert_eq!(format_human_duration(Duration::from_millis(250)), "250ms");
+        assert_eq!(format_human_duration(Duration::from_secs(90)), "1m30s");
+        assert_eq!(format_human_duration(Duration::from_secs(3600)), "1h");
+    }
 
     #[test]
     fn parses_caddy_style_listen_shorthand() {
