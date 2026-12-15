@@ -5,9 +5,11 @@ use tracing_subscriber::EnvFilter;
 use rprox::cli::Cli;
 use rprox::config::Config;
 use rprox::server::Server;
+use rprox::tls::{init_crypto_provider, is_fips_enabled};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    init_crypto_provider();
     let cli = Cli::parse();
 
     let filter = EnvFilter::try_from_default_env()
@@ -33,7 +35,38 @@ async fn main() -> Result<()> {
 
 fn print_config_summary(config: &Config) {
     println!("Configuration valid.");
+    println!(
+        "  crypto: {}",
+        if is_fips_enabled() {
+            "AWS-LC FIPS 140-3"
+        } else {
+            "AWS-LC (post-quantum enabled)"
+        }
+    );
     println!("  listen: {}", config.listen);
+    match &config.tls {
+        Some(tls) => {
+            let mode = if tls.self_signed {
+                "self-signed".to_string()
+            } else if let Some(dir) = &tls.cert_dir {
+                format!("cert_dir={}", dir.display())
+            } else {
+                format!(
+                    "cert={}",
+                    tls.cert
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                )
+            };
+            println!(
+                "  tls: enabled ({mode}, reload={}, http3={})",
+                fmt_opt_dur(tls.reload_interval),
+                tls.http3
+            );
+        }
+        None => println!("  tls: disabled (HTTP/1.1 + HTTP/2 h2c)"),
+    }
     println!(
         "  shutdown_timeout: {}",
         humantime::format_duration(config.shutdown_timeout)
@@ -43,11 +76,12 @@ fn print_config_summary(config: &Config) {
         let host = route.host.as_deref().unwrap_or("*");
         let upstreams: Vec<&str> = route.upstreams.iter().map(|u| u.raw.as_str()).collect();
         println!(
-            "    - {} [host={} path={}{} -> {}] (connect={}, header={}, idle={}, request={})",
+            "    - {} [host={} path={}{} proto={:?} -> {}] (connect={}, header={}, idle={}, request={})",
             route.name,
             host,
             route.path_prefix,
             if route.strip_prefix { " strip" } else { "" },
+            route.upstream_protocol,
             upstreams.join(", "),
             humantime::format_duration(route.timeouts.connect),
             fmt_opt_dur(route.timeouts.response_header),

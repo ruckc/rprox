@@ -2,26 +2,53 @@
 name = "rprox"
 version = "0.1.0"
 edition = "2024"
-description = "A simple, Caddy-inspired HTTP and WebSocket reverse proxy in Rust"
+description = "A simple, Caddy-inspired HTTP/1.1, HTTP/2, HTTP/3, and WebSocket reverse proxy in Rust"
 license = "MIT"
+
+[features]
+default = ["crypto-aws-lc"]
+crypto-aws-lc = [
+    "rustls/aws_lc_rs",
+    "rustls/prefer-post-quantum",
+    "tokio-rustls/aws-lc-rs",
+    "hyper-rustls/aws-lc-rs",
+    "quinn/rustls-aws-lc-rs",
+    "rcgen/aws_lc_rs",
+]
+fips = [
+    "rustls/fips",
+    "tokio-rustls/fips",
+    "hyper-rustls/fips",
+    "quinn/rustls-aws-lc-rs-fips",
+    "rcgen/fips",
+]
 
 [dependencies]
 anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
 humantime = "2"
-hyper = { version = "1", features = ["client", "http1", "server"] }
-hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "server", "tokio"] }
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "logging", "tls12", "webpki-roots", "webpki-tokio"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "server", "server-auto", "tokio"] }
+quinn = { version = "0.11", default-features = false, features = ["log", "runtime-tokio"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-toml = "0.8"
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
+toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 futures-util = "0.3"
-tokio-tungstenite = "0.26"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }

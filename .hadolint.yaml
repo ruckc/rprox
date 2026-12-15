@@ -1,0 +1,7 @@
+# Hadolint configuration for Dockerfile and Dockerfile.fips.
+# Run locally with: `mise run hadolint`
+
+failure-threshold: warning
+ignored:
+  # Ephemeral Debian build-stage apt packages in Dockerfile.fips do not need exact patch pinning.
+  - DL3008

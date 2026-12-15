@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Duration;
 
 use http::Uri;
@@ -15,6 +16,8 @@ pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_TLS_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
+pub const DEFAULT_CERT_DIR: &str = "/etc/rprox/tls";
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -30,6 +33,9 @@ pub enum ConfigError {
 
     #[error("invalid listen address '{0}': expected host:port or :port")]
     InvalidListenAddr(String),
+
+    #[error("invalid TLS configuration: {0}")]
+    InvalidTls(String),
 
     #[error("configuration must define at least one route")]
     NoRoutes,
@@ -83,6 +89,133 @@ impl<'de> Deserialize<'de> for DurationSetting {
     }
 }
 
+/// Upstream HTTP protocol selection per route.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpstreamProtocol {
+    /// Negotiates HTTP/2 or HTTP/1.1 via ALPN for `https://`, and uses HTTP/1.1 for `http://`.
+    #[default]
+    Auto,
+    /// Forces HTTP/1.1 to upstreams.
+    H1,
+    /// Forces HTTP/2 (over TLS ALPN for `https://`, or cleartext h2c for `http://`).
+    H2,
+    /// Cleartext HTTP/2 prior knowledge (`http://` upstreams).
+    H2c,
+}
+
+impl FromStr for UpstreamProtocol {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "h1" | "http1" | "http/1.1" => Ok(Self::H1),
+            "h2" | "http2" | "http/2" => Ok(Self::H2),
+            "h2c" => Ok(Self::H2c),
+            other => Err(format!(
+                "invalid upstream protocol '{other}': expected auto, h1, h2, or h2c"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawTlsConfig {
+    /// Directory containing `tls.crt` and `tls.key` (e.g. a Kubernetes / cert-manager TLS Secret mount).
+    pub cert_dir: Option<PathBuf>,
+    /// Explicit path to PEM certificate chain file.
+    pub cert: Option<PathBuf>,
+    /// Explicit path to PEM private key file.
+    pub key: Option<PathBuf>,
+    /// Generate an in-memory self-signed certificate (for local development/testing only).
+    #[serde(default)]
+    pub self_signed: bool,
+    /// Additional SAN hostnames when `self_signed = true`.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// Interval for polling `tls.crt` / `tls.key` changes for zero-downtime cert-manager rotation.
+    /// Defaults to `"30s"`. Set to `"none"` or `"0s"` to disable hot-reloading.
+    pub reload_interval: Option<DurationSetting>,
+    /// Enable HTTP/3 (QUIC over UDP on the listen port). Defaults to `true` when `[tls]` is present.
+    pub http3: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TlsConfig {
+    pub cert_dir: Option<PathBuf>,
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    pub self_signed: bool,
+    pub hosts: Vec<String>,
+    pub reload_interval: Option<Duration>,
+    pub http3: bool,
+}
+
+impl TlsConfig {
+    pub fn from_raw(raw: RawTlsConfig) -> Result<Self, ConfigError> {
+        let http3 = raw.http3.unwrap_or(true);
+        let reload_interval = match raw.reload_interval {
+            Some(setting) => setting.into_option(),
+            None => Some(DEFAULT_TLS_RELOAD_INTERVAL),
+        };
+
+        if raw.self_signed {
+            if raw.cert.is_some() || raw.key.is_some() || raw.cert_dir.is_some() {
+                return Err(ConfigError::InvalidTls(
+                    "cannot specify cert, key, or cert_dir together with self_signed = true"
+                        .to_string(),
+                ));
+            }
+        } else if let Some(ref dir) = raw.cert_dir {
+            if raw.cert.is_some() || raw.key.is_some() {
+                return Err(ConfigError::InvalidTls(
+                    "specify either 'cert_dir' or explicit 'cert'/'key', not both".to_string(),
+                ));
+            }
+            if dir.as_os_str().is_empty() {
+                return Err(ConfigError::InvalidTls(
+                    "'cert_dir' cannot be empty".to_string(),
+                ));
+            }
+        } else if raw.cert.is_none() || raw.key.is_none() {
+            return Err(ConfigError::InvalidTls(
+                "specify 'cert_dir' (for cert-manager tls.crt/tls.key), both 'cert' and 'key', or 'self_signed = true'".to_string(),
+            ));
+        }
+
+        Ok(Self {
+            cert_dir: raw.cert_dir,
+            cert: raw.cert,
+            key: raw.key,
+            self_signed: raw.self_signed,
+            hosts: raw.hosts,
+            reload_interval,
+            http3,
+        })
+    }
+
+    /// Returns resolved `(cert_path, key_path)` for file-backed / cert-manager TLS.
+    pub fn resolved_cert_and_key(&self) -> Option<(PathBuf, PathBuf)> {
+        if self.self_signed {
+            return None;
+        }
+        if let Some(dir) = &self.cert_dir {
+            return Some((dir.join("tls.crt"), dir.join("tls.key")));
+        }
+        match (&self.cert, &self.key) {
+            (Some(c), Some(k)) => Some((c.clone(), k.clone())),
+            _ => None,
+        }
+    }
+
+    /// Checks whether a directory contains standard cert-manager `tls.crt` and `tls.key` files.
+    pub fn dir_has_tls_pair(dir: &Path) -> bool {
+        dir.join("tls.crt").is_file() && dir.join("tls.key").is_file()
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawTimeouts {
@@ -114,6 +247,10 @@ pub struct RawRoute {
     pub upstream: Option<String>,
     pub upstreams: Option<Vec<String>>,
     #[serde(default)]
+    pub upstream_protocol: UpstreamProtocol,
+    #[serde(default)]
+    pub upstream_insecure_skip_verify: bool,
+    #[serde(default)]
     pub timeouts: RawTimeouts,
     #[serde(default)]
     pub headers: RawHeaders,
@@ -124,6 +261,7 @@ pub struct RawRoute {
 pub struct RawConfig {
     pub listen: Option<String>,
     pub shutdown_timeout: Option<DurationSetting>,
+    pub tls: Option<RawTlsConfig>,
     #[serde(default)]
     pub timeouts: RawTimeouts,
     #[serde(default)]
@@ -186,9 +324,29 @@ impl TimeoutConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamScheme {
+    Http,
+    Https,
+}
+
+impl UpstreamScheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+
+    pub fn is_tls(self) -> bool {
+        matches!(self, Self::Https)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Upstream {
     pub raw: String,
+    pub scheme: UpstreamScheme,
     pub authority: String,
     pub host: String,
     pub port: u16,
@@ -202,21 +360,20 @@ impl Upstream {
             return Err("upstream address cannot be empty".to_string());
         }
 
-        let normalized = if let Some(rest) = trimmed.strip_prefix("ws://") {
-            format!("http://{rest}")
-        } else if trimmed.starts_with("https://") || trimmed.starts_with("wss://") {
-            return Err(format!(
-                "TLS upstreams ('{trimmed}') are not yet supported; use http://, ws://, or host:port"
-            ));
+        let (scheme, normalized) = if let Some(rest) = trimmed.strip_prefix("ws://") {
+            (UpstreamScheme::Http, format!("http://{rest}"))
+        } else if let Some(rest) = trimmed.strip_prefix("wss://") {
+            (UpstreamScheme::Https, format!("https://{rest}"))
+        } else if trimmed.starts_with("http://") {
+            (UpstreamScheme::Http, trimmed.to_string())
+        } else if trimmed.starts_with("https://") {
+            (UpstreamScheme::Https, trimmed.to_string())
         } else if trimmed.contains("://") {
-            if !trimmed.starts_with("http://") {
-                return Err(format!(
-                    "unsupported upstream scheme in '{trimmed}'; expected http://, ws://, or host:port"
-                ));
-            }
-            trimmed.to_string()
+            return Err(format!(
+                "unsupported upstream scheme in '{trimmed}'; expected http://, https://, ws://, wss://, or host:port"
+            ));
         } else {
-            format!("http://{trimmed}")
+            (UpstreamScheme::Http, format!("http://{trimmed}"))
         };
 
         let uri: Uri = normalized
@@ -230,7 +387,8 @@ impl Upstream {
         if host.is_empty() {
             return Err(format!("upstream '{trimmed}' has an empty host"));
         }
-        let port = authority.port_u16().unwrap_or(80);
+        let default_port = if scheme.is_tls() { 443 } else { 80 };
+        let port = authority.port_u16().unwrap_or(default_port);
         let authority_str = authority.as_str().to_string();
 
         let raw_path = uri.path();
@@ -242,6 +400,7 @@ impl Upstream {
 
         Ok(Self {
             raw: trimmed.to_string(),
+            scheme,
             authority: authority_str,
             host,
             port,
@@ -249,9 +408,21 @@ impl Upstream {
         })
     }
 
+    pub fn is_tls(&self) -> bool {
+        self.scheme.is_tls()
+    }
+
     /// TCP connect target (`host:port`, with IPv6 already bracketed by `http::Uri`).
     pub fn tcp_addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+
+    /// Unbracketed hostname for TLS SNI `ServerName`.
+    pub fn tls_server_name(&self) -> &str {
+        self.host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&self.host)
     }
 
     /// Build the origin-form path and query (`/path?query`) for this upstream.
@@ -280,11 +451,11 @@ impl Upstream {
         out
     }
 
-    /// Build the absolute `http://authority/path?query` URI for hyper's legacy client.
-    pub fn build_http_uri(&self, req_path: &str, query: Option<&str>) -> Result<Uri, http::Error> {
+    /// Build the absolute `http(s)://authority/path?query` URI for hyper's client.
+    pub fn build_uri(&self, req_path: &str, query: Option<&str>) -> Result<Uri, http::Error> {
         let path_and_query = self.build_origin_path_and_query(req_path, query);
         Uri::builder()
-            .scheme("http")
+            .scheme(self.scheme.as_str())
             .authority(self.authority.as_str())
             .path_and_query(path_and_query)
             .build()
@@ -299,6 +470,8 @@ pub struct RouteConfig {
     pub strip_prefix: bool,
     pub preserve_host: bool,
     pub upstreams: Vec<Upstream>,
+    pub upstream_protocol: UpstreamProtocol,
+    pub upstream_insecure_skip_verify: bool,
     pub timeouts: TimeoutConfig,
     pub request_headers: Vec<(HeaderName, HeaderValue)>,
     pub response_headers: Vec<(HeaderName, HeaderValue)>,
@@ -308,6 +481,8 @@ pub struct RouteConfig {
 pub struct Config {
     pub listen: SocketAddr,
     pub shutdown_timeout: Duration,
+    pub tls: Option<TlsConfig>,
+    pub global_idle_timeout: Option<Duration>,
     pub routes: Vec<RouteConfig>,
 }
 
@@ -333,6 +508,11 @@ impl Config {
             Some(DurationSetting::Duration(d)) => d,
             Some(DurationSetting::Disabled) => Duration::ZERO,
             None => DEFAULT_SHUTDOWN_TIMEOUT,
+        };
+
+        let tls = match raw.tls {
+            Some(raw_tls) => Some(TlsConfig::from_raw(raw_tls)?),
+            None => None,
         };
 
         let global_timeouts = TimeoutConfig::default().apply_raw(&raw.timeouts);
@@ -401,6 +581,15 @@ impl Config {
                         route: route_name.clone(),
                         message,
                     })?;
+                if raw_route.upstream_protocol == UpstreamProtocol::H2c && parsed.is_tls() {
+                    return Err(ConfigError::InvalidRoute {
+                        route: route_name.clone(),
+                        message: format!(
+                            "upstream '{}' uses TLS, which cannot be combined with upstream_protocol = \"h2c\"; use \"h2\" or \"auto\"",
+                            parsed.raw
+                        ),
+                    });
+                }
                 upstreams.push(parsed);
             }
 
@@ -418,6 +607,8 @@ impl Config {
                 strip_prefix: raw_route.strip_prefix,
                 preserve_host: raw_route.preserve_host,
                 upstreams,
+                upstream_protocol: raw_route.upstream_protocol,
+                upstream_insecure_skip_verify: raw_route.upstream_insecure_skip_verify,
                 timeouts,
                 request_headers,
                 response_headers,
@@ -427,19 +618,26 @@ impl Config {
         Ok(Self {
             listen,
             shutdown_timeout,
+            tls,
+            global_idle_timeout: global_timeouts.idle,
             routes,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn from_quick_cli(
         listen: &str,
         upstreams: Vec<String>,
         preserve_host: bool,
+        upstream_protocol: UpstreamProtocol,
+        upstream_insecure_skip_verify: bool,
+        tls: Option<RawTlsConfig>,
         timeouts: RawTimeouts,
     ) -> Result<Self, ConfigError> {
         let raw = RawConfig {
             listen: Some(listen.to_string()),
             shutdown_timeout: None,
+            tls,
             timeouts: RawTimeouts::default(),
             routes: vec![RawRoute {
                 name: Some("default".to_string()),
@@ -449,6 +647,8 @@ impl Config {
                 preserve_host,
                 upstream: None,
                 upstreams: Some(upstreams),
+                upstream_protocol,
+                upstream_insecure_skip_verify,
                 timeouts,
                 headers: RawHeaders::default(),
             }],
@@ -501,7 +701,6 @@ fn normalize_path_prefix(raw: Option<&str>) -> Result<String, String> {
     if !trimmed.starts_with('/') {
         return Err(format!("path '{trimmed}' must start with '/'"));
     }
-    // Support Caddy-style `/api/*` shorthand by stripping a trailing `/*`.
     let without_glob = trimmed.strip_suffix("/*").unwrap_or(trimmed);
     let normalized = without_glob.trim_end_matches('/');
     if normalized.is_empty() {
@@ -548,10 +747,43 @@ mod tests {
     }
 
     #[test]
-    fn parses_full_toml_with_timeout_inheritance_and_overrides() {
+    fn parses_cert_manager_cert_dir_and_reload_interval() {
         let toml = r#"
-            listen = ":8080"
+            listen = ":8443"
+
+            [tls]
+            cert_dir = "/etc/rprox/tls"
+            reload_interval = "15s"
+            http3 = true
+
+            [[routes]]
+            path = "/"
+            upstream = "127.0.0.1:3000"
+        "#;
+
+        let cfg = Config::from_toml_str(toml).unwrap();
+        let tls = cfg.tls.as_ref().unwrap();
+        assert_eq!(
+            tls.resolved_cert_and_key(),
+            Some((
+                PathBuf::from("/etc/rprox/tls/tls.crt"),
+                PathBuf::from("/etc/rprox/tls/tls.key"),
+            ))
+        );
+        assert_eq!(tls.reload_interval, Some(Duration::from_secs(15)));
+        assert!(tls.http3);
+    }
+
+    #[test]
+    fn parses_full_toml_with_tls_http2_http3_and_overrides() {
+        let toml = r#"
+            listen = ":8443"
             shutdown_timeout = "15s"
+
+            [tls]
+            self_signed = true
+            hosts = ["api.localhost"]
+            http3 = true
 
             [timeouts]
             connect = "3s"
@@ -564,12 +796,14 @@ mod tests {
             host = "API.Localhost"
             path = "/v1/*"
             strip_prefix = true
+            upstream_protocol = "h2c"
             upstreams = ["127.0.0.1:3001", "http://127.0.0.1:3002"]
 
             [[routes]]
-            name = "ws"
+            name = "secure-ws"
             path = "/ws"
-            upstream = "ws://127.0.0.1:4000"
+            upstream = "wss://127.0.0.1:4443"
+            upstream_insecure_skip_verify = true
 
             [routes.timeouts]
             idle = "none"
@@ -577,14 +811,18 @@ mod tests {
         "#;
 
         let cfg = Config::from_toml_str(toml).unwrap();
-        assert_eq!(cfg.listen, "0.0.0.0:8080".parse().unwrap());
+        assert_eq!(cfg.listen, "0.0.0.0:8443".parse().unwrap());
         assert_eq!(cfg.shutdown_timeout, Duration::from_secs(15));
+        let tls = cfg.tls.as_ref().unwrap();
+        assert!(tls.self_signed);
+        assert!(tls.http3);
         assert_eq!(cfg.routes.len(), 2);
 
         let api = &cfg.routes[0];
         assert_eq!(api.host.as_deref(), Some("api.localhost"));
         assert_eq!(api.path_prefix, "/v1");
         assert!(api.strip_prefix);
+        assert_eq!(api.upstream_protocol, UpstreamProtocol::H2c);
         assert_eq!(api.upstreams.len(), 2);
         assert_eq!(api.timeouts.connect, Duration::from_secs(3));
         assert_eq!(api.timeouts.response_header, Some(Duration::from_secs(20)));
@@ -592,10 +830,11 @@ mod tests {
         assert_eq!(api.timeouts.request, Some(Duration::from_secs(60)));
 
         let ws = &cfg.routes[1];
-        assert_eq!(ws.upstreams[0].authority, "127.0.0.1:4000");
+        assert!(ws.upstreams[0].is_tls());
+        assert_eq!(ws.upstreams[0].authority, "127.0.0.1:4443");
+        assert!(ws.upstream_insecure_skip_verify);
         assert_eq!(ws.timeouts.idle, None);
         assert_eq!(ws.timeouts.request, None);
-        assert_eq!(ws.timeouts.connect, Duration::from_secs(3));
     }
 
     #[test]
@@ -610,7 +849,9 @@ mod tests {
 
     #[test]
     fn upstream_builds_paths_cleanly() {
-        let u = Upstream::parse("http://127.0.0.1:3000/base/").unwrap();
+        let u = Upstream::parse("https://example.com/base/").unwrap();
+        assert!(u.is_tls());
+        assert_eq!(u.port, 443);
         assert_eq!(u.base_path, "/base");
         assert_eq!(u.build_origin_path_and_query("/", None), "/base");
         assert_eq!(

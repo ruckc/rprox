@@ -1,4 +1,4 @@
-name: CI, Release & Publish
+name: CI, Security, Release & Publish
 
 on:
   push:
@@ -36,10 +36,54 @@ jobs:
       - name: Validate example configuration
         run: mise run validate
 
+  security:
+    name: Security & Supply-Chain Checks
+    runs-on: enzarb
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain & security tools via mise
+        uses: jdx/mise-action@v2
+        with:
+          cache: true
+
+      - name: Run cargo-deny (RustSec, licenses, bans, sources)
+        run: mise run deny
+
+      - name: Run cargo-audit (RustSec advisory check)
+        run: mise run audit
+
+      - name: Lint Dockerfiles with hadolint
+        run: mise run hadolint
+
+      - name: Generate Trivy filesystem & misconfig SARIF report
+        run: |
+          trivy fs \
+            --config trivy.yaml \
+            --scanners vuln,secret,misconfig \
+            --format sarif \
+            --output trivy-fs.sarif \
+            .
+
+      - name: Upload Trivy filesystem SARIF to GitHub Security
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+      - name: Enforce Trivy filesystem & Dockerfile security gate
+        run: mise run trivy-fs
+
   release:
     name: Auto-Version & Tag Release
     runs-on: enzarb
-    needs: [check]
+    needs: [check, security]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
@@ -91,19 +135,88 @@ jobs:
           fi
 
   docker:
-    name: Build & Publish Container
+    name: Build, Scan & Publish (${{ matrix.variant }})
     runs-on: enzarb
-    needs: [check, release]
+    needs: [check, security, release]
     if: >-
       always() &&
       needs.check.result == 'success' &&
+      needs.security.result == 'success' &&
       (needs.release.result == 'success' || needs.release.result == 'skipped')
     permissions:
       contents: read
       packages: write
+      security-events: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: standard
+            dockerfile: ./Dockerfile
+            suffix: ""
+          - variant: fips
+            dockerfile: ./Dockerfile.fips
+            suffix: "-fips"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install Trivy via mise
+        uses: jdx/mise-action@v2
+        with:
+          cache: true
+          install_args: trivy
+
+      - name: Build local distroless image for security scanning
+        run: |
+          docker build \
+            -f "${{ matrix.dockerfile }}" \
+            --build-arg "RPROX_VERSION=${{ needs.release.outputs.version }}${{ matrix.suffix }}" \
+            -t "rprox-scan:${{ matrix.variant }}" \
+            .
+
+      - name: Generate Trivy container image SARIF report
+        run: |
+          trivy image \
+            --config trivy.yaml \
+            --scanners vuln,secret \
+            --ignore-unfixed \
+            --format sarif \
+            --output "trivy-image-${{ matrix.variant }}.sarif" \
+            "rprox-scan:${{ matrix.variant }}"
+
+      - name: Upload Trivy image SARIF to GitHub Security
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-image-${{ matrix.variant }}.sarif
+          category: trivy-image-${{ matrix.variant }}
+
+      - name: Enforce Trivy container image security gate (blocks publish on HIGH/CRITICAL)
+        run: |
+          trivy image \
+            --config trivy.yaml \
+            --scanners vuln,secret \
+            --ignore-unfixed \
+            --exit-code 1 \
+            "rprox-scan:${{ matrix.variant }}"
+
+      - name: Generate SPDX SBOM for container image
+        run: |
+          trivy image \
+            --format spdx-json \
+            --output "sbom-${{ matrix.variant }}.spdx.json" \
+            "rprox-scan:${{ matrix.variant }}"
+
+      - name: Upload SPDX SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-${{ matrix.variant }}
+          path: sbom-${{ matrix.variant }}.spdx.json
+          retention-days: 30
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'
@@ -118,8 +231,10 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            suffix=${{ matrix.suffix }}
           labels: |
-            org.opencontainers.image.version=${{ needs.release.outputs.version || github.sha }}
+            org.opencontainers.image.version=${{ needs.release.outputs.version || github.sha }}${{ matrix.suffix }}
           tags: |
             type=ref,event=pr
             type=raw,value=${{ needs.release.outputs.version }},enable=${{ needs.release.outputs.version != '' }}
@@ -128,13 +243,32 @@ jobs:
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=sha,prefix=sha-
 
-      - name: Build and push image
+      - name: Push verified distroless image to GHCR
+        id: push
+        if: github.event_name != 'pull_request'
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: ./Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
+          file: ${{ matrix.dockerfile }}
+          push: true
           build-args: |
-            RPROX_VERSION=${{ needs.release.outputs.version }}
+            RPROX_VERSION=${{ needs.release.outputs.version }}${{ matrix.suffix }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Attest SLSA build provenance
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest SPDX SBOM
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-sbom@v2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: sbom-${{ matrix.variant }}.spdx.json
+          push-to-registry: true

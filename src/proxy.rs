@@ -6,24 +6,27 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{CONNECTION, HOST, HeaderName, HeaderValue, UPGRADE};
+use http::header::{ALT_SVC, CONNECTION, HOST, HeaderName, HeaderValue, UPGRADE};
 use http::{HeaderMap, Request, Response, StatusCode, Uri, Version};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
-use hyper::body::Incoming;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use rustls::pki_types::ServerName;
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{Instant, Sleep};
+use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
-use crate::config::{Config, TimeoutConfig, Upstream};
+use crate::config::{Config, Upstream, UpstreamProtocol};
 use crate::router::{Route, Router};
+use crate::tls::build_upstream_tls_config;
 
 const UPGRADE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
@@ -51,6 +54,9 @@ pub enum ProxyBodyError {
     #[error("upstream stream error: {0}")]
     Hyper(#[from] hyper::Error),
 
+    #[error("http/3 stream error: {0}")]
+    Http3(String),
+
     #[error("stream idle timeout exceeded")]
     IdleTimeout,
 
@@ -59,6 +65,14 @@ pub enum ProxyBodyError {
 }
 
 pub type ProxyBody = BoxBody<Bytes, ProxyBodyError>;
+
+/// Per-request transport metadata passed from TCP/TLS (HTTP/1.1, HTTP/2) or QUIC (HTTP/3) listeners.
+pub struct RequestContext {
+    pub client_addr: SocketAddr,
+    pub is_tls: bool,
+    pub alt_svc_port: Option<u16>,
+    pub client_upgrade: Option<hyper::upgrade::OnUpgrade>,
+}
 
 /// Wraps a streaming HTTP body to enforce per-route idle timeouts and optional
 /// total request deadlines without buffering response chunks.
@@ -88,7 +102,8 @@ impl<B> TimeoutBody<B> {
 
 impl<B> Body for TimeoutBody<B>
 where
-    B: Body<Data = Bytes, Error = hyper::Error> + Unpin,
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<ProxyBodyError>,
 {
     type Data = Bytes;
     type Error = ProxyBodyError;
@@ -106,7 +121,7 @@ where
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(ProxyBodyError::Hyper(err)))),
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err.into()))),
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => {
                 if let Some(sleep) = this.request_sleep.as_mut()
@@ -133,20 +148,18 @@ where
     }
 }
 
+type UpstreamClient = Client<HttpsConnector<HttpConnector>, ProxyBody>;
+
 pub struct ProxyState {
     router: Router,
-    clients: Vec<Client<HttpConnector, ProxyBody>>,
+    clients: Vec<UpstreamClient>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
 impl ProxyState {
     pub fn new(config: &Config, shutdown_rx: watch::Receiver<bool>) -> Self {
         let router = Router::new(config.routes.clone());
-        let clients = router
-            .routes()
-            .iter()
-            .map(|route| build_route_client(&route.timeouts))
-            .collect();
+        let clients = router.routes().iter().map(build_route_client).collect();
 
         Self {
             router,
@@ -161,11 +174,12 @@ impl ProxyState {
 
     pub async fn handle_request(
         self: Arc<Self>,
-        req: Request<Incoming>,
-        client_addr: SocketAddr,
+        req: Request<ProxyBody>,
+        ctx: RequestContext,
     ) -> Response<ProxyBody> {
         let started_at = Instant::now();
         let method = req.method().clone();
+        let client_version = req.version();
         let req_path = req.uri().path().to_string();
         let req_query = req.uri().query().map(str::to_string);
         let original_host = extract_request_host(&req);
@@ -175,8 +189,9 @@ impl ProxyState {
             .match_request(original_host.as_deref(), &req_path)
         else {
             debug!(
-                %client_addr,
+                client_addr = %ctx.client_addr,
                 %method,
+                ?client_version,
                 host = original_host.as_deref().unwrap_or(""),
                 path = %req_path,
                 "no matching route"
@@ -187,17 +202,20 @@ impl ProxyState {
         let route = matched.route;
         let upstream = matched.upstream;
         let rewritten_path = matched.rewritten_path;
-        let is_upgrade = is_upgrade_request(req.headers());
+        let is_upgrade = ctx.client_upgrade.is_some() && is_upgrade_request(req.headers());
 
-        let resp = if is_upgrade {
+        let mut resp = if is_upgrade {
+            let client_upgrade = ctx.client_upgrade.expect("checked is_some above");
             self.proxy_upgrade(
                 req,
+                client_upgrade,
                 route,
                 upstream,
                 &rewritten_path,
                 req_query.as_deref(),
                 original_host.as_deref(),
-                client_addr,
+                ctx.client_addr,
+                ctx.is_tls,
                 started_at,
             )
             .await
@@ -209,19 +227,30 @@ impl ProxyState {
                 &rewritten_path,
                 req_query.as_deref(),
                 original_host.as_deref(),
-                client_addr,
+                ctx.client_addr,
+                ctx.is_tls,
                 started_at,
             )
             .await
         };
 
+        // Advertise HTTP/3 availability to TLS HTTP/1.1 & HTTP/2 clients.
+        if let Some(port) = ctx.alt_svc_port
+            && resp.status() != StatusCode::SWITCHING_PROTOCOLS
+            && !resp.headers().contains_key(ALT_SVC)
+            && let Ok(val) = HeaderValue::from_str(&format!("h3=\":{port}\"; ma=86400"))
+        {
+            resp.headers_mut().insert(ALT_SVC, val);
+        }
+
         info!(
-            %client_addr,
+            client_addr = %ctx.client_addr,
             %method,
+            proto = ?client_version,
             host = original_host.as_deref().unwrap_or("-"),
             path = %req_path,
             route = %route.name,
-            upstream = %upstream.authority,
+            upstream = %upstream.raw,
             upgrade = is_upgrade,
             status = resp.status().as_u16(),
             latency_ms = started_at.elapsed().as_millis() as u64,
@@ -234,16 +263,17 @@ impl ProxyState {
     #[allow(clippy::too_many_arguments)]
     async fn proxy_http(
         &self,
-        req: Request<Incoming>,
+        req: Request<ProxyBody>,
         route: &Route,
         upstream: &Upstream,
         rewritten_path: &str,
         query: Option<&str>,
         original_host: Option<&str>,
         client_addr: SocketAddr,
+        is_tls: bool,
         started_at: Instant,
     ) -> Response<ProxyBody> {
-        let target_uri = match upstream.build_http_uri(rewritten_path, query) {
+        let target_uri = match upstream.build_uri(rewritten_path, query) {
             Ok(uri) => uri,
             Err(err) => {
                 warn!(route = %route.name, %err, "failed to build upstream URI");
@@ -254,7 +284,11 @@ impl ProxyState {
         let request_deadline = route.timeouts.request.map(|d| started_at + d);
         let (mut parts, incoming_body) = req.into_parts();
         parts.uri = target_uri;
-        parts.version = Version::HTTP_11;
+        parts.version = match route.upstream_protocol {
+            UpstreamProtocol::H2c => Version::HTTP_2,
+            UpstreamProtocol::H2 if !upstream.is_tls() => Version::HTTP_2,
+            _ => Version::HTTP_11,
+        };
 
         prepare_upstream_headers(
             &mut parts.headers,
@@ -262,6 +296,8 @@ impl ProxyState {
             upstream,
             original_host,
             client_addr,
+            is_tls,
+            false,
             false,
         );
 
@@ -278,7 +314,7 @@ impl ProxyState {
                 Err(_) => {
                     warn!(
                         route = %route.name,
-                        upstream = %upstream.authority,
+                        upstream = %upstream.raw,
                         timeout_ms = dur.as_millis() as u64,
                         "upstream response header timeout"
                     );
@@ -296,7 +332,7 @@ impl ProxyState {
             Err(err) => {
                 warn!(
                     route = %route.name,
-                    upstream = %upstream.authority,
+                    upstream = %upstream.raw,
                     %err,
                     "upstream HTTP request failed"
                 );
@@ -326,13 +362,15 @@ impl ProxyState {
     #[allow(clippy::too_many_arguments)]
     async fn proxy_upgrade(
         &self,
-        mut req: Request<Incoming>,
+        req: Request<ProxyBody>,
+        client_upgrade: hyper::upgrade::OnUpgrade,
         route: &Route,
         upstream: &Upstream,
         rewritten_path: &str,
         query: Option<&str>,
         original_host: Option<&str>,
         client_addr: SocketAddr,
+        is_tls: bool,
         started_at: Instant,
     ) -> Response<ProxyBody> {
         let tcp_addr = upstream.tcp_addr();
@@ -367,16 +405,102 @@ impl ProxyState {
 
         let _ = tcp_stream.set_nodelay(true);
 
+        if upstream.is_tls() {
+            let tls_cfg = build_upstream_tls_config(
+                route.upstream_insecure_skip_verify,
+                vec![b"http/1.1".to_vec()],
+            );
+            let connector = TlsConnector::from(Arc::new(tls_cfg));
+            let server_name = match ServerName::try_from(upstream.tls_server_name().to_string()) {
+                Ok(name) => name,
+                Err(err) => {
+                    warn!(route = %route.name, upstream = %upstream.raw, %err, "invalid TLS server name");
+                    return text_response(StatusCode::BAD_GATEWAY, "502 Bad Gateway\n");
+                }
+            };
+
+            let tls_stream = match tokio::time::timeout(
+                route.timeouts.connect,
+                connector.connect(server_name, tcp_stream),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
+                    warn!(route = %route.name, upstream = %upstream.raw, %err, "upstream TLS handshake failed for upgrade");
+                    return text_response(
+                        StatusCode::BAD_GATEWAY,
+                        "502 Bad Gateway: upstream TLS handshake failed\n",
+                    );
+                }
+                Err(_) => {
+                    return text_response(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "504 Gateway Timeout: upstream TLS handshake timed out\n",
+                    );
+                }
+            };
+
+            self.finish_upgrade_handshake(
+                tls_stream,
+                req,
+                client_upgrade,
+                route,
+                upstream,
+                rewritten_path,
+                query,
+                original_host,
+                client_addr,
+                is_tls,
+                started_at,
+            )
+            .await
+        } else {
+            self.finish_upgrade_handshake(
+                tcp_stream,
+                req,
+                client_upgrade,
+                route,
+                upstream,
+                rewritten_path,
+                query,
+                original_host,
+                client_addr,
+                is_tls,
+                started_at,
+            )
+            .await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_upgrade_handshake<S>(
+        &self,
+        stream: S,
+        req: Request<ProxyBody>,
+        client_upgrade: hyper::upgrade::OnUpgrade,
+        route: &Route,
+        upstream: &Upstream,
+        rewritten_path: &str,
+        query: Option<&str>,
+        original_host: Option<&str>,
+        client_addr: SocketAddr,
+        is_tls: bool,
+        started_at: Instant,
+    ) -> Response<ProxyBody>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let handshake = hyper::client::conn::http1::Builder::new()
             .preserve_header_case(true)
             .title_case_headers(false)
-            .handshake(TokioIo::new(tcp_stream));
+            .handshake(TokioIo::new(stream));
 
         let (mut sender, conn) = match tokio::time::timeout(route.timeouts.connect, handshake).await
         {
             Ok(Ok(pair)) => pair,
             Ok(Err(err)) => {
-                warn!(route = %route.name, upstream = %tcp_addr, %err, "upstream HTTP/1.1 handshake failed");
+                warn!(route = %route.name, upstream = %upstream.raw, %err, "upstream HTTP/1.1 handshake failed");
                 return text_response(StatusCode::BAD_GATEWAY, "502 Bad Gateway\n");
             }
             Err(_) => {
@@ -401,9 +525,6 @@ impl ProxyState {
             }
         };
 
-        // Capture the client upgrade future before dismantling the request.
-        let client_upgrade = hyper::upgrade::on(&mut req);
-
         let (mut parts, incoming_body) = req.into_parts();
         parts.uri = origin_uri;
         parts.version = Version::HTTP_11;
@@ -414,6 +535,8 @@ impl ProxyState {
             upstream,
             original_host,
             client_addr,
+            is_tls,
+            true,
             true,
         );
 
@@ -428,7 +551,7 @@ impl ProxyState {
                 Err(_) => {
                     warn!(
                         route = %route.name,
-                        upstream = %upstream.authority,
+                        upstream = %upstream.raw,
                         "upstream upgrade response header timeout"
                     );
                     return text_response(
@@ -445,7 +568,7 @@ impl ProxyState {
             Err(err) => {
                 warn!(
                     route = %route.name,
-                    upstream = %upstream.authority,
+                    upstream = %upstream.raw,
                     %err,
                     "upstream upgrade request failed"
                 );
@@ -493,7 +616,6 @@ impl ProxyState {
 
             client_res
         } else {
-            // Upstream rejected or answered the upgrade request with a normal HTTP status (e.g. 401/403/404).
             let (mut res_parts, res_body) = upstream_res.into_parts();
             strip_hop_by_hop_headers(&mut res_parts.headers, false);
             apply_header_overrides(&mut res_parts.headers, &route.response_headers);
@@ -590,8 +712,8 @@ async fn copy_bidirectional_with_idle_timeout<A, B>(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> std::io::Result<(u64, u64, &'static str)>
 where
-    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut a_read, mut a_write) = tokio::io::split(a);
     let (mut b_read, mut b_write) = tokio::io::split(b);
@@ -677,28 +799,58 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
             return;
         }
     }
-    // Channel closed; stay pending rather than abruptly tearing down active tunnels.
     std::future::pending::<()>().await;
 }
 
-fn build_route_client(timeouts: &TimeoutConfig) -> Client<HttpConnector, ProxyBody> {
-    let mut connector = HttpConnector::new();
-    connector.set_connect_timeout(Some(timeouts.connect));
-    connector.set_nodelay(true);
-    connector.set_keepalive(Some(TCP_KEEPALIVE));
-    connector.enforce_http(true);
+fn build_route_client(route: &Route) -> UpstreamClient {
+    let mut http_connector = HttpConnector::new();
+    http_connector.set_connect_timeout(Some(route.timeouts.connect));
+    http_connector.set_nodelay(true);
+    http_connector.set_keepalive(Some(TCP_KEEPALIVE));
+    http_connector.enforce_http(false);
+
+    // Leave ALPN empty for HttpsConnectorBuilder; `.enable_http1()` / `.enable_http2()`
+    // configures ALPN automatically and asserts it is not pre-populated.
+    let tls_cfg = build_upstream_tls_config(route.upstream_insecure_skip_verify, Vec::new());
+
+    let connector = match route.upstream_protocol {
+        UpstreamProtocol::H1 => HttpsConnectorBuilder::new()
+            .with_tls_config(tls_cfg)
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(http_connector),
+        UpstreamProtocol::H2 | UpstreamProtocol::H2c => HttpsConnectorBuilder::new()
+            .with_tls_config(tls_cfg)
+            .https_or_http()
+            .enable_http2()
+            .wrap_connector(http_connector),
+        UpstreamProtocol::Auto => HttpsConnectorBuilder::new()
+            .with_tls_config(tls_cfg)
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .wrap_connector(http_connector),
+    };
 
     let mut builder = Client::builder(TokioExecutor::new());
     builder
+        .pool_timer(TokioTimer::new())
         .http1_preserve_header_case(true)
         .http1_title_case_headers(false)
-        .pool_idle_timeout(timeouts.idle);
+        .pool_idle_timeout(route.timeouts.idle);
+
+    if matches!(
+        route.upstream_protocol,
+        UpstreamProtocol::H2 | UpstreamProtocol::H2c
+    ) {
+        builder.http2_only(true);
+    }
 
     builder.build(connector)
 }
 
 fn effective_header_timeout(
-    timeouts: TimeoutConfig,
+    timeouts: crate::config::TimeoutConfig,
     request_deadline: Option<Instant>,
 ) -> Option<Duration> {
     let remaining_request = request_deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
@@ -730,13 +882,16 @@ pub fn is_upgrade_request(headers: &HeaderMap) -> bool {
         .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_upstream_headers(
     headers: &mut HeaderMap,
     route: &Route,
     upstream: &Upstream,
     original_host: Option<&str>,
     client_addr: SocketAddr,
+    is_tls: bool,
     is_upgrade: bool,
+    require_explicit_host: bool,
 ) {
     strip_hop_by_hop_headers(headers, is_upgrade);
 
@@ -746,8 +901,14 @@ fn prepare_upstream_headers(
         {
             headers.insert(HOST, val);
         }
-    } else if let Ok(val) = HeaderValue::from_str(&upstream.authority) {
-        headers.insert(HOST, val);
+    } else if require_explicit_host {
+        if let Ok(val) = HeaderValue::from_str(&upstream.authority) {
+            headers.insert(HOST, val);
+        }
+    } else {
+        // Removing Host lets hyper derive Host (HTTP/1.1) or :authority (HTTP/2)
+        // cleanly from the upstream request URI without HTTP/2 authority conflicts.
+        headers.remove(HOST);
     }
 
     // X-Forwarded-For: append client IP.
@@ -768,16 +929,16 @@ fn prepare_upstream_headers(
         headers.insert(X_FORWARDED_HOST.clone(), val);
     }
 
-    // X-Forwarded-Proto: set to http if not already present.
+    // X-Forwarded-Proto: set to https/http if not already present.
     if !headers.contains_key(&X_FORWARDED_PROTO) {
-        headers.insert(X_FORWARDED_PROTO.clone(), HeaderValue::from_static("http"));
+        let proto = if is_tls { "https" } else { "http" };
+        headers.insert(X_FORWARDED_PROTO.clone(), HeaderValue::from_static(proto));
     }
 
     apply_header_overrides(headers, &route.request_headers);
 }
 
 fn strip_hop_by_hop_headers(headers: &mut HeaderMap, preserve_upgrade: bool) {
-    // Collect any custom header names listed in Connection header(s).
     let dynamic_tokens: Vec<String> = headers
         .get_all(CONNECTION)
         .iter()
@@ -814,7 +975,7 @@ fn apply_header_overrides(headers: &mut HeaderMap, overrides: &[(HeaderName, Hea
     }
 }
 
-fn empty_body() -> ProxyBody {
+pub fn empty_body() -> ProxyBody {
     Empty::<Bytes>::new()
         .map_err(|never| match never {})
         .boxed()

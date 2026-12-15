@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use http::header::{HeaderName, HeaderValue};
 
-use crate::config::{RouteConfig, TimeoutConfig, Upstream};
+use crate::config::{RouteConfig, TimeoutConfig, Upstream, UpstreamProtocol};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostMatcher {
@@ -60,6 +60,8 @@ pub struct Route {
     pub strip_prefix: bool,
     pub preserve_host: bool,
     pub upstreams: Vec<Upstream>,
+    pub upstream_protocol: UpstreamProtocol,
+    pub upstream_insecure_skip_verify: bool,
     next_upstream: AtomicUsize,
     pub timeouts: TimeoutConfig,
     pub request_headers: Vec<(HeaderName, HeaderValue)>,
@@ -76,6 +78,8 @@ impl Route {
             strip_prefix: cfg.strip_prefix,
             preserve_host: cfg.preserve_host,
             upstreams: cfg.upstreams,
+            upstream_protocol: cfg.upstream_protocol,
+            upstream_insecure_skip_verify: cfg.upstream_insecure_skip_verify,
             next_upstream: AtomicUsize::new(0),
             timeouts: cfg.timeouts,
             request_headers: cfg.request_headers,

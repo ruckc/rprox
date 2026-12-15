@@ -1,0 +1,11 @@
+# Shared Trivy defaults for filesystem, Dockerfile, and container image scans.
+# Run locally with: `mise run trivy-fs` or `mise run trivy-image`
+
+severity:
+  - HIGH
+  - CRITICAL
+
+scan:
+  skip-dirs:
+    - target
+    - .git

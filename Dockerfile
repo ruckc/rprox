@@ -23,11 +23,17 @@ RUN touch src/lib.rs src/main.rs && \
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 
-LABEL org.opencontainers.image.source="https://github.com/ruckc/rprox" \
-      org.opencontainers.image.description="A simple, Caddy-inspired HTTP and WebSocket reverse proxy in Rust" \
+LABEL org.opencontainers.image.title="rprox" \
+      org.opencontainers.image.source="https://github.com/ruckc/rprox" \
+      org.opencontainers.image.description="A simple, Caddy-inspired HTTP/1.1, HTTP/2, HTTP/3, and WebSocket reverse proxy in Rust" \
       org.opencontainers.image.licenses="MIT"
 
 COPY --from=builder /app/target/release/rprox /usr/local/bin/rprox
 
-EXPOSE 8080
+# Explicit numeric non-root UID/GID (distroless `nonroot`) for Kubernetes runAsNonRoot compliance.
+USER 65532:65532
+
+# Mount cert-manager / Kubernetes TLS Secret (`tls.crt`, `tls.key`) at /etc/rprox/tls
+# (auto-detected with zero-downtime hot-reload) or specify RPROX_TLS_CERT_DIR.
+EXPOSE 8080/tcp 8443/tcp 8443/udp
 ENTRYPOINT ["/usr/local/bin/rprox"]

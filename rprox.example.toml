@@ -6,10 +6,27 @@
 #   rprox --config rprox.example.toml --validate
 
 # Address to listen on. Supports standard "host:port" or Caddy-style ":8080".
+# Without [tls], listens on TCP for HTTP/1.1 (including WebSockets) and HTTP/2 (h2c).
+# With [tls], listens on TCP (HTTPS: HTTP/2 + HTTP/1.1 + WSS) and UDP (HTTP/3 QUIC).
 listen = "127.0.0.1:8080"
 
 # Graceful shutdown drain period before closing remaining active connections.
 shutdown_timeout = "10s"
+
+# Optional TLS + HTTP/3 configuration (uncomment to enable HTTPS, HTTP/2 ALPN, and HTTP/3).
+# In containers, mounting a cert-manager Kubernetes TLS Secret (`tls.crt` + `tls.key`) at
+# `/etc/rprox/tls` is auto-detected with zero-downtime certificate hot-reloading.
+# [tls]
+# # Standard cert-manager / Kubernetes TLS Secret directory (`tls.crt` and `tls.key`):
+# cert_dir = "/etc/rprox/tls"
+# # Or explicit PEM file paths:
+# # cert = "/etc/rprox/tls/tls.crt"
+# # key = "/etc/rprox/tls/tls.key"
+# # Automatically reload certificates when cert-manager rotates them (default: "30s"):
+# reload_interval = "30s"
+# # Enable HTTP/3 (QUIC over UDP on the same listen port). Defaults to true when [tls] is set.
+# http3 = true
+# # For local dev/testing only, you may set `self_signed = true` instead of `cert_dir`/`cert`/`key`.
 
 # Global default timeouts (inherited by all routes unless overridden).
 # Use "0s", "none", or "off" on a route to disable an inherited timeout.
@@ -19,7 +36,7 @@ connect = "5s"
 # Maximum wait for upstream to send HTTP response headers.
 # Does NOT limit streaming response bodies or upgraded WebSocket connections.
 response_header = "30s"
-# Idle timeout for keep-alive pools, streaming bodies, and WebSocket tunnels.
+# Idle timeout for keep-alive pools, streaming bodies, WebSocket tunnels, and QUIC connections.
 idle = "60s"
 # Optional total end-to-end HTTP request timeout.
 # Leave unset by default so long-lived HTTP/SSE and WebSockets are not cut off.
@@ -32,6 +49,8 @@ host = "api.localhost"
 path = "/v1"
 strip_prefix = true
 preserve_host = false
+# Upstream protocol: "auto" (default), "h1", "h2", or "h2c" (cleartext HTTP/2)
+upstream_protocol = "auto"
 upstreams = [
   "http://127.0.0.1:3001",
   "http://127.0.0.1:3002",
@@ -72,4 +91,4 @@ upstream = "127.0.0.1:5000"
 [[routes]]
 name = "default"
 path = "/"
-upstream = "127.0.0.1:3000"
+upstream = "http://127.0.0.1:3000"

@@ -1,0 +1,113 @@
+name: Scheduled Security Scan
+
+on:
+  schedule:
+    # Daily CVE & dependency rescan at 06:00 UTC.
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  repo-security:
+    name: Daily Rust & Repo Security Audit
+    runs-on: enzarb
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install security tools via mise
+        uses: jdx/mise-action@v2
+        with:
+          cache: true
+
+      - name: Run cargo-deny
+        run: mise run deny
+
+      - name: Run cargo-audit
+        run: mise run audit
+
+      - name: Lint Dockerfiles with hadolint
+        run: mise run hadolint
+
+      - name: Scan repository with Trivy (SARIF)
+        run: |
+          trivy fs \
+            --config trivy.yaml \
+            --scanners vuln,secret,misconfig \
+            --format sarif \
+            --output trivy-fs-scheduled.sarif \
+            .
+
+      - name: Upload Trivy repository SARIF
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-fs-scheduled.sarif
+          category: trivy-fs-scheduled
+
+      - name: Enforce Trivy filesystem gate
+        run: mise run trivy-fs
+
+  image-security:
+    name: Daily Published Image Scan (${{ matrix.tag }})
+    runs-on: enzarb
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ["latest", "latest-fips"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Trivy via mise
+        uses: jdx/mise-action@v2
+        with:
+          cache: true
+          install_args: trivy
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Scan published GHCR image with Trivy (SARIF)
+        run: |
+          IMAGE="${REGISTRY}/${IMAGE_NAME,,}:${{ matrix.tag }}"
+          trivy image \
+            --config trivy.yaml \
+            --scanners vuln,secret \
+            --ignore-unfixed \
+            --format sarif \
+            --output "trivy-scheduled-${{ matrix.tag }}.sarif" \
+            "$IMAGE"
+
+      - name: Upload Trivy image SARIF
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-scheduled-${{ matrix.tag }}.sarif
+          category: trivy-scheduled-${{ matrix.tag }}
+
+      - name: Enforce Trivy image gate
+        run: |
+          IMAGE="${REGISTRY}/${IMAGE_NAME,,}:${{ matrix.tag }}"
+          trivy image \
+            --config trivy.yaml \
+            --scanners vuln,secret \
+            --ignore-unfixed \
+            --exit-code 1 \
+            "$IMAGE"

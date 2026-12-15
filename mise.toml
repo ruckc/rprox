@@ -1,5 +1,9 @@
 [tools]
 rust = { version = "1.100.1", components = "clippy,rustfmt" }
+trivy = "latest"
+cargo-deny = "latest"
+cargo-audit = "latest"
+hadolint = "latest"
 
 [env]
 RUST_LOG = "rprox=info"
@@ -11,6 +15,10 @@ run = "cargo build"
 [tasks.release]
 description = "Build rprox in release mode"
 run = "cargo build --release"
+
+[tasks.build-fips]
+description = "Build rprox with AWS-LC FIPS 140-3 crypto (requires cmake, go, clang)"
+run = "cargo build --release --no-default-features --features fips"
 
 [tasks.test]
 description = "Run unit and integration tests"
@@ -40,6 +48,38 @@ run = "cargo run -- --config rprox.example.toml --validate"
 description = "Run rprox (pass extra CLI args after --)"
 run = "cargo run --"
 
+[tasks.deny]
+description = "Check RustSec advisories, licenses, bans, and sources with cargo-deny"
+run = "cargo deny check"
+
+[tasks.audit]
+description = "Audit Cargo.lock against the RustSec advisory database"
+run = "cargo audit"
+
+[tasks.hadolint]
+description = "Lint Dockerfile and Dockerfile.fips with hadolint"
+run = "hadolint Dockerfile Dockerfile.fips"
+
+[tasks.trivy-fs]
+description = "Scan repository, Cargo.lock, and Dockerfiles with Trivy"
+run = "trivy fs --config trivy.yaml --scanners vuln,secret,misconfig --exit-code 1 ."
+
+[tasks.trivy-image]
+description = "Scan the local standard distroless image with Trivy"
+run = "trivy image --config trivy.yaml --scanners vuln,secret --ignore-unfixed --exit-code 1 rprox:local"
+
+[tasks.trivy-image-fips]
+description = "Scan the local FIPS distroless image with Trivy"
+run = "trivy image --config trivy.yaml --scanners vuln,secret --ignore-unfixed --exit-code 1 rprox:local-fips"
+
+[tasks.security]
+description = "Run all repository security checks (cargo-deny, cargo-audit, hadolint, trivy-fs)"
+depends = ["deny", "audit", "hadolint", "trivy-fs"]
+
 [tasks.docker-build]
-description = "Build the rprox container image locally"
+description = "Build the standard distroless container image locally"
 run = "docker build -t rprox:local ."
+
+[tasks.docker-build-fips]
+description = "Build the FIPS 140-3 distroless container image locally"
+run = "docker build -f Dockerfile.fips -t rprox:local-fips ."
