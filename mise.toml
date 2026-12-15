@@ -1,0 +1,45 @@
+[tools]
+rust = { version = "1.100.1", components = "clippy,rustfmt" }
+
+[env]
+RUST_LOG = "rprox=info"
+
+[tasks.build]
+description = "Build rprox in debug mode"
+run = "cargo build"
+
+[tasks.release]
+description = "Build rprox in release mode"
+run = "cargo build --release"
+
+[tasks.test]
+description = "Run unit and integration tests"
+run = "cargo test"
+
+[tasks.lint]
+description = "Run clippy lints"
+run = "cargo clippy --all-targets -- -D warnings"
+
+[tasks.fmt]
+description = "Format Rust source files"
+run = "cargo fmt --all"
+
+[tasks.fmt-check]
+description = "Check Rust formatting without modifying files"
+run = "cargo fmt --all -- --check"
+
+[tasks.check]
+description = "Run formatting check, clippy lints, and tests"
+depends = ["fmt-check", "lint", "test"]
+
+[tasks.validate]
+description = "Validate the example rprox configuration"
+run = "cargo run -- --config rprox.example.toml --validate"
+
+[tasks.run]
+description = "Run rprox (pass extra CLI args after --)"
+run = "cargo run --"
+
+[tasks.docker-build]
+description = "Build the rprox container image locally"
+run = "docker build -t rprox:local ."

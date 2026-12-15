@@ -1,0 +1,27 @@
+[package]
+name = "rprox"
+version = "0.1.0"
+edition = "2024"
+description = "A simple, Caddy-inspired HTTP and WebSocket reverse proxy in Rust"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+humantime = "2"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "server", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+futures-util = "0.3"
+tokio-tungstenite = "0.26"

@@ -1,0 +1,75 @@
+# rprox example configuration
+#
+# Start with:
+#   rprox --config rprox.example.toml
+# Or validate without starting:
+#   rprox --config rprox.example.toml --validate
+
+# Address to listen on. Supports standard "host:port" or Caddy-style ":8080".
+listen = "127.0.0.1:8080"
+
+# Graceful shutdown drain period before closing remaining active connections.
+shutdown_timeout = "10s"
+
+# Global default timeouts (inherited by all routes unless overridden).
+# Use "0s", "none", or "off" on a route to disable an inherited timeout.
+[timeouts]
+# TCP connect timeout to upstream.
+connect = "5s"
+# Maximum wait for upstream to send HTTP response headers.
+# Does NOT limit streaming response bodies or upgraded WebSocket connections.
+response_header = "30s"
+# Idle timeout for keep-alive pools, streaming bodies, and WebSocket tunnels.
+idle = "60s"
+# Optional total end-to-end HTTP request timeout.
+# Leave unset by default so long-lived HTTP/SSE and WebSockets are not cut off.
+# request = "30s"
+
+# Short-lived API route with round-robin load balancing and strict request timeout.
+[[routes]]
+name = "api"
+host = "api.localhost"
+path = "/v1"
+strip_prefix = true
+preserve_host = false
+upstreams = [
+  "http://127.0.0.1:3001",
+  "http://127.0.0.1:3002",
+]
+
+[routes.timeouts]
+connect = "2s"
+response_header = "10s"
+request = "30s"
+
+[routes.headers.request_set]
+X-Proxy = "rprox"
+
+[routes.headers.response_set]
+X-Served-By = "rprox"
+
+# Long-lived WebSocket / SSE route with extended idle timeout and no total request limit.
+[[routes]]
+name = "realtime"
+path = "/ws"
+upstream = "ws://127.0.0.1:4000"
+
+[routes.timeouts]
+connect = "5s"
+response_header = "10s"
+idle = "5m"
+request = "none"
+
+# Wildcard subdomain route example.
+[[routes]]
+name = "preview-apps"
+host = "*.preview.localhost"
+path = "/"
+preserve_host = true
+upstream = "127.0.0.1:5000"
+
+# Catch-all default route.
+[[routes]]
+name = "default"
+path = "/"
+upstream = "127.0.0.1:3000"
