@@ -9,6 +9,9 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  # Self-hosted runners run as a user whose passwd home differs from $HOME; rustup-init
+  # otherwise logs a spurious "$HOME differs from euid-obtained home directory" error.
+  RUSTUP_INIT_SKIP_SUDO_CHECK: "yes"
 
 jobs:
   repo-security:
@@ -45,9 +48,9 @@ jobs:
             .
 
       - name: Upload Trivy repository SARIF
-        if: always()
+        if: always() && hashFiles('*.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: trivy-fs-scheduled.sarif
           category: trivy-fs-scheduled
@@ -95,9 +98,9 @@ jobs:
             "$IMAGE"
 
       - name: Upload Trivy image SARIF
-        if: always()
+        if: always() && hashFiles('*.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: trivy-scheduled-${{ matrix.tag }}.sarif
           category: trivy-scheduled-${{ matrix.tag }}

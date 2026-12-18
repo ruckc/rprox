@@ -14,6 +14,9 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  # Self-hosted runners run as a user whose passwd home differs from $HOME; rustup-init
+  # otherwise logs a spurious "$HOME differs from euid-obtained home directory" error.
+  RUSTUP_INIT_SKIP_SUDO_CHECK: "yes"
 
 jobs:
   check:
@@ -70,9 +73,9 @@ jobs:
             .
 
       - name: Upload Trivy filesystem SARIF to GitHub Security
-        if: always()
+        if: always() && hashFiles('*.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: trivy-fs.sarif
           category: trivy-fs
@@ -163,9 +166,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up QEMU for cross-platform builds
-        uses: docker/setup-qemu-action@v3
-
+      # No QEMU: the Dockerfiles cross-compile arm64 on the native build platform.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -194,9 +195,9 @@ jobs:
             "rprox-scan:${{ matrix.variant }}"
 
       - name: Upload Trivy image SARIF to GitHub Security
-        if: always()
+        if: always() && hashFiles('*.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: trivy-image-${{ matrix.variant }}.sarif
           category: trivy-image-${{ matrix.variant }}

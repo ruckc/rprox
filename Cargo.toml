@@ -19,7 +19,12 @@ fips = [
     "rustls/fips",
     "tokio-rustls/fips",
     "hyper-rustls/fips",
+    # quinn gates `Endpoint::server` on its `aws-lc-rs` feature, which `rustls-aws-lc-rs-fips` omits.
+    "quinn/aws-lc-rs",
     "quinn/rustls-aws-lc-rs-fips",
+    # rcgen 0.14 `fips` alone trips its "no crypto backend" compile_error; `aws_lc_rs` selects the
+    # aws-lc-rs code path, which links AWS-LC-FIPS because `aws-lc-rs/fips` is enabled.
+    "rcgen/aws_lc_rs",
     "rcgen/fips",
 ]
 

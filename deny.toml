@@ -2,8 +2,16 @@
 # Run locally with: `mise run deny`
 
 [graph]
+# Only resolve dependencies for the platforms rprox ships on; this keeps Windows/wasm-only
+# crates (and their duplicate versions) out of the license, ban, and advisory checks.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+# Check the FIPS feature set (aws-lc-fips-sys) alongside the default crypto backend.
 all-features = false
 no-default-features = false
+features = ["fips"]
 
 [advisories]
 version = 2
@@ -15,7 +23,6 @@ version = 2
 confidence-threshold = 0.8
 allow = [
     "Apache-2.0",
-    "Apache-2.0 WITH LLVM-exception",
     "BSD-3-Clause",
     "CC0-1.0",
     "CDLA-Permissive-2.0",

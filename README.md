@@ -103,7 +103,7 @@ See [rprox.example.toml](./rprox.example.toml) for a complete annotated example.
 
 ## Distroless Container Images, cert-manager & FIPS 140-3
 
-`rprox` is packaged as two minimal non-root distroless images on `gcr.io/distroless/cc-debian12:nonroot` (no shell, minimal attack surface):
+`rprox` is packaged as two minimal non-root distroless images on `gcr.io/distroless/cc-debian13:nonroot` (no shell, minimal attack surface):
 
 - **Standard** (`Dockerfile`): AWS-LC cryptography with post-quantum TLS 1.3 (`X25519MLKEM768`) — published as `ghcr.io/ruckc/rprox:latest`, `:X.Y.Z`, `:X.Y`, `:X`, `:sha-<commit>`.
 - **FIPS 140-3** (`Dockerfile.fips`): built with `--no-default-features --features fips` (AWS-LC FIPS 140-3 validated cryptographic module + `rustls/fips` strict compliance checks on TCP TLS, HTTP/3 QUIC, and upstream TLS) — published as `ghcr.io/ruckc/rprox:latest-fips`, `:X.Y.Z-fips`, `:X.Y-fips`, `:X-fips`, `:sha-<commit>-fips`.
@@ -152,7 +152,7 @@ Both local development (via `mise`) and CI (`runs-on: enzarb`) enforce defense-i
 
 - **Trivy (`trivy.yaml`)**: scans the repository, `Cargo.lock`, Dockerfiles (misconfigurations & secrets), and built distroless container images (blocking GHCR publishing on fixable `HIGH`/`CRITICAL` CVEs or secrets) while uploading SARIF reports to GitHub Code Scanning.
 - **RustSec & Supply Chain (`deny.toml`)**: `cargo-deny` and `cargo-audit` verify `Cargo.lock` against the RustSec advisory database, enforce OSI-permissive license compliance, ban wildcard deps, and restrict crate sources to `crates.io`.
-- **Dockerfile linting (`.hadolint.yaml`)**: `hadolint` validates both `Dockerfile` and `Dockerfile.fips` (both run as explicit non-root numeric UID/GID `65532:65532` on `gcr.io/distroless/cc-debian12:nonroot`).
+- **Dockerfile linting (`.hadolint.yaml`)**: `hadolint` validates both `Dockerfile` and `Dockerfile.fips` (both run as explicit non-root numeric UID/GID `65532:65532` on `gcr.io/distroless/cc-debian13:nonroot`).
 - **SBOM & SLSA Provenance**: every published standard and `-fips` image generates an SPDX SBOM and signs both SLSA Build Provenance and SPDX SBOM attestations to `ghcr.io`.
 - **Daily scheduled rescans**: [.github/workflows/security.yml](./.github/workflows/security.yml) rescans the repo and published `:latest` / `:latest-fips` images daily at `06:00 UTC`.
 
@@ -179,4 +179,4 @@ Every push to `main` runs [.github/workflows/ci.yml](./.github/workflows/ci.yml)
    - `feat!:` / `<type>!:` or `BREAKING CHANGE:` footer -> **major** bump
    - `feat:` / `feat(scope):` -> **minor** bump
    - Any other commit (`fix:`, `perf:`, `refactor:`, `docs:`, `chore:`, etc.) -> **patch** bump
-4. Build both standard and `-fips` distroless images, scan each with Trivy (gating push on fixable `HIGH`/`CRITICAL` CVEs), generate SPDX SBOMs, push to `ghcr.io/ruckc/rprox`, and attach SLSA Build Provenance + SBOM attestations.
+4. Build both standard and `-fips` distroless images for `linux/amd64` and `linux/arm64` (the Dockerfiles cross-compile on the build host's native platform, so no QEMU/binfmt is required), scan each with Trivy (gating push on fixable `HIGH`/`CRITICAL` CVEs), generate SPDX SBOMs, push to `ghcr.io/ruckc/rprox`, and attach SLSA Build Provenance + SBOM attestations.

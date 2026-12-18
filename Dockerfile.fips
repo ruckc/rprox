@@ -1,47 +1,78 @@
 # syntax=docker/dockerfile:1
 #
 # FIPS 140-3 distroless build using AWS-LC-FIPS (`--no-default-features --features fips`).
+#
+# The builder always runs on the build host's native platform and cross-compiles for
+# TARGETPLATFORM, so multi-arch images (linux/amd64, linux/arm64) build without QEMU.
 
-FROM rust:1.100.1-slim-bookworm AS builder
+FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie AS builder
 WORKDIR /app
 
+ARG TARGETARCH
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
 # aws-lc-fips-sys requires CMake, Go, Clang/libclang, and build-essential to compile the
-# NIST FIPS 140-3 validated AWS-LC cryptographic module from source.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    cmake \
-    golang-go \
-    clang \
-    libclang-dev \
-    pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+# NIST FIPS 140-3 validated AWS-LC cryptographic module from source. A cross C/C++ toolchain
+# is added when the target architecture differs from the build host.
+# hadolint ignore=SC2086
+RUN case "${TARGETARCH}" in \
+      amd64) target=x86_64-unknown-linux-gnu; gnu=x86-64-linux-gnu; cross="gcc-x86-64-linux-gnu g++-x86-64-linux-gnu libc6-dev-amd64-cross" ;; \
+      arm64) target=aarch64-unknown-linux-gnu; gnu=aarch64-linux-gnu; cross="gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross" ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac && \
+    echo "${target}" > /rust-target && \
+    if [ "$(rustc -vV | sed -n 's/^host: //p')" = "${target}" ]; then cross=""; fi && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+      build-essential \
+      cmake \
+      golang-go \
+      clang \
+      libclang-dev \
+      pkg-config \
+      ${cross} && \
+    rm -rf /var/lib/apt/lists/* && \
+    if [ -n "${cross}" ]; then \
+      rustup target add "${target}" && \
+      triple="${target//-/_}" && \
+      { echo "export CC_${triple}=${gnu}-gcc"; \
+        echo "export CXX_${triple}=${gnu}-g++"; \
+        echo "export AR_${triple}=${gnu}-ar"; \
+        echo "export CARGO_TARGET_${triple^^}_LINKER=${gnu}-gcc"; \
+        echo "export BINDGEN_EXTRA_CLANG_ARGS_${triple}=--sysroot=/usr/${gnu}"; } > /cross-env; \
+    else \
+      touch /cross-env; \
+    fi
 
 # Pre-build dependencies in a dedicated layer for faster rebuilds.
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src && \
+RUN . /cross-env && target="$(cat /rust-target)" && \
+    mkdir -p src && \
     echo 'fn main() {}' > src/main.rs && \
     echo '' > src/lib.rs && \
-    cargo build --release --locked --no-default-features --features fips && \
+    cargo build --release --locked --no-default-features --features fips --target "${target}" && \
     rm -rf src \
-      target/release/.fingerprint/rprox-* \
-      target/release/deps/rprox* \
-      target/release/deps/librprox* \
-      target/release/rprox*
+      "target/${target}/release/.fingerprint/rprox-"* \
+      "target/${target}/release/deps/rprox"* \
+      "target/${target}/release/deps/librprox"* \
+      "target/${target}/release/rprox"*
 
 COPY src ./src
 ARG RPROX_VERSION=""
 ENV RPROX_VERSION=${RPROX_VERSION}
-RUN touch src/lib.rs src/main.rs && \
-    cargo build --release --locked --no-default-features --features fips
+RUN . /cross-env && target="$(cat /rust-target)" && \
+    touch src/lib.rs src/main.rs && \
+    cargo build --release --locked --no-default-features --features fips --target "${target}" && \
+    cp "target/${target}/release/rprox" /app/rprox
 
-FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
 
 LABEL org.opencontainers.image.title="rprox (FIPS 140-3)" \
       org.opencontainers.image.source="https://github.com/ruckc/rprox" \
       org.opencontainers.image.description="FIPS 140-3 build of rprox — HTTP/1.1, HTTP/2, HTTP/3, and WebSocket reverse proxy" \
       org.opencontainers.image.licenses="MIT"
 
-COPY --from=builder /app/target/release/rprox /usr/local/bin/rprox
+COPY --from=builder /app/rprox /usr/local/bin/rprox
 
 # Explicit numeric non-root UID/GID (distroless `nonroot`) for Kubernetes runAsNonRoot compliance.
 USER 65532:65532
